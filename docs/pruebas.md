@@ -12,6 +12,27 @@
 
 ---
 
+# PARTE 0: MATRIZ DE QA - EDIFICIOS FANTASMA, CONSTRUCCIÓN ANIMADA Y VISTA COMPLETA DEL MAPA
+
+**Rama:** `feature/brandon-construccion-campus`  
+**Versión de la app:** `1.3.1` (versionCode `5`), build debug  
+**Dispositivo:** dispositivo físico Android (modelo y API: por completar)  
+**Pruebas automatizadas:** 22 pruebas unitarias nuevas (`ConstruccionTest`, `VistaMapaTest`, `FantasmasEncimadosTest`, `MejorasTest`)
+
+| ID | Caso de Prueba | Categoría | Pasos de Ejecución | Resultado Esperado | Resultado Observado | Estado |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **CP-OBRA-01** | Edificios sin comprar visibles como fantasmas | Flujo principal | 1. Iniciar partida.<br>2. Recorrer el mapa. | Cada terreno sin comprar muestra su edificio translúcido. | Los edificios sin comprar se ven como fantasmas. | ✅ APROBADO |
+| **CP-OBRA-02** | Construcción animada al comprar | Flujo principal | 1. Tocar un edificio sin comprar.<br>2. Comprarlo. | Grúa y trabajadores arman el edificio por bloques con barra de progreso. | La obra se completa y el edificio queda construido. | ✅ APROBADO |
+| **CP-OBRA-03** | Mejora con remodelación por zonas | Flujo principal | 1. Comprar ESCOM.<br>2. Mejorar a nivel 2. | La grúa retira lo anterior y coloca lo nuevo sin que aparezcan elementos de golpe al final. | Remodelación completa con mensaje de obra terminada. | ✅ APROBADO |
+| **CP-OBRA-04** | Alejar la cámara hasta ver todo el terreno | Navegación | 1. Alejar el zoom al máximo. | El terreno completo cabe en pantalla. | Se ve el mapa completo. | ✅ APROBADO |
+| **CP-OBRA-05** | Transparencia gradual de fantasmas que tapan | Usabilidad | 1. Comprar ESCOM.<br>2. Acercarse a ESCOM.<br>3. Deslizar la cámara hacia Biológicas. | El fantasma se aclara al enfocar ESCOM y recupera opacidad al alejarse. | El cambio es gradual en ambos sentidos. | ✅ APROBADO |
+| **CP-OBRA-06** | Compra con saldo insuficiente | Estado alterno | 1. Abrir un edificio más caro que el saldo. | El botón queda deshabilitado, no inicia obra y el edificio sigue como fantasma. | Por ejecutar. | ⏳ PENDIENTE |
+| **CP-OBRA-07** | Pausa y velocidad 2x durante la obra | Estado alterno | 1. Comprar un edificio.<br>2. Pausar, reanudar y cambiar a 2x. | La obra se detiene en pausa y avanza al doble en 2x. | Por ejecutar. | ⏳ PENDIENTE |
+| **CP-OBRA-08** | Minimizar la app durante la obra | Ciclo de vida | 1. Comprar un edificio.<br>2. Ir a Inicio y regresar. | La app regresa sin cierres; la obra continúa o aparece terminada. | Por ejecutar. | ⏳ PENDIENTE |
+| **CP-OBRA-09** | Texto del sistema ampliado | Accesibilidad | 1. Subir el tamaño de fuente al máximo.<br>2. Comprar un edificio. | La barra y su texto siguen legibles y la ventana de compra es usable. | Por ejecutar. | ⏳ PENDIENTE |
+
+---
+
 # PARTE I: MATRIZ DE QA OFICIAL - ENTREGA 2 (ACTUALIZACIÓN GOOGLE PLAY)
 
 ## 📋 Resumen Ejecutivo de Pruebas (Entrega 2)
