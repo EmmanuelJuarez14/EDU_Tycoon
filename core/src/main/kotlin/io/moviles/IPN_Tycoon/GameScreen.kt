@@ -42,6 +42,9 @@ import io.moviles.IPN_Tycoon.engine.EventEngine
 import io.moviles.IPN_Tycoon.engine.EventoEfecto
 import io.moviles.IPN_Tycoon.engine.GameCycleEngine
 import io.moviles.IPN_Tycoon.engine.GameEvent
+import io.moviles.IPN_Tycoon.engine.FantasmasEncimados
+import io.moviles.IPN_Tycoon.engine.GestorObras
+import io.moviles.IPN_Tycoon.engine.VistaMapa
 import io.moviles.IPN_Tycoon.engine.OpcionDecision
 import io.moviles.IPN_Tycoon.engine.VelocidadCiclo
 import ktx.actors.onChange
@@ -68,7 +71,8 @@ class GameScreen(game: Main) : BaseScreen(game) {
     private val cycleTimeController = CycleTimeController(cycleDuration)
 
     // ── Ajustes de Optimización ──────────────────────────────────────
-    private val maxZoom                = 7.0f
+    /** Depende de la pantalla: permite alejarse hasta ver el terreno completo. */
+    private var maxZoom                = VistaMapa.ZOOM_NORMAL
     private val maxZoomForLabels       = 4.0f
     private val maxZoomForFullBuildings = 5.8f
 
@@ -100,6 +104,8 @@ class GameScreen(game: Main) : BaseScreen(game) {
         map?.let { IsometricTiledMapRenderer(it) }
     }
 
+    private val mapaLejano: MapaLejano? by lazy { map?.let { MapaLejano(it) } }
+
     private val layerIndicesToRender: IntArray by lazy {
         val m = map ?: return@lazy intArrayOf()
         (0 until m.layers.count)
@@ -114,6 +120,14 @@ class GameScreen(game: Main) : BaseScreen(game) {
         position.set(-436f, 1360f, 0f)
     }
     private var initialZoom = 5f
+    private val tempCamara = Vector3()
+    private val tempCentro = Vector3()
+    private val estaComprado: (String) -> Boolean = { PropiedadRepository.getPropiedad(it)?.comprada == true }
+    private val distanciaALaCamara: (String) -> Float = { id ->
+        val entry = renderEntries.firstOrNull { it.propiedad.id == id }
+        if (entry == null) Float.MAX_VALUE / 4f
+        else Vector2.dst(camera.position.x, camera.position.y, entry.bWorldX, entry.bWorldY + entry.propiedad.renderH / 2f)
+    }
     private val targetCameraPos = Vector3(-436f, 1360f, 0f)
 
     // ── OPTIMIZACIÓN: Screen-space rect para culling 2D barato ────────
@@ -160,7 +174,8 @@ class GameScreen(game: Main) : BaseScreen(game) {
     // no llamar a getBuildingTexture() cada frame (evita hashmap lookup + lambda)
     private fun getBuildingTexture(propiedad: Propiedad): Texture? {
         val prefix = propiedad.texturePrefix ?: return null
-        val key    = "${prefix}lvl${propiedad.nivel}"
+        // Un edificio sin comprar usa el dibujo de nivel 1 para mostrarse como fantasma
+        val key    = "${prefix}lvl${propiedad.nivel.coerceAtLeast(1)}"
         // getOrPut con valor ya computado evita la lambda en cache hit
         val cached = buildingTextureCache[key]
         if (cached != null) return cached
@@ -191,6 +206,9 @@ class GameScreen(game: Main) : BaseScreen(game) {
         pixmap.dispose()
         tex.apply { setFilter(Texture.TextureFilter.Linear, Texture.TextureFilter.Linear) }
     }
+
+    // ── Obras: construcción por bloques ───────────────────────────────
+    private val obraRenderer = ObraRenderer()
 
     // ── Diálogo ───────────────────────────────────────────────────────
     private var dialogoActor: DialogoActor? = null
@@ -462,6 +480,9 @@ class GameScreen(game: Main) : BaseScreen(game) {
         decisionWindow = null
         decisionEngine.reset()
 
+        // Una obra que se quedó a medias aparece terminada
+        terminarObras()
+
         val multiplexer = InputMultiplexer()
         multiplexer.addProcessor(stage)
 
@@ -514,11 +535,13 @@ class GameScreen(game: Main) : BaseScreen(game) {
                             val rawName   = obj.name ?: ""
                             val propId    = puntosAPropiedad[rawName] ?: rawName
                             val propiedad = PropiedadRepository.getPropiedad(propId) ?: return false
+                            // Mientras se construye no se abre la ficha
+                            if (GestorObras.obra(propiedad.id) != null) return true
 
                             currentInfoWindow = BuildingInfoWindow(propiedad) {
                                 // Invalidar HUD y refrescar la textura cacheada del entry
                                 hudDirty = true
-                                invalidateRenderEntry(propId)
+                                iniciarObra(propiedad.id)
                                 Gdx.app.log("GAME", "${propiedad.nombre} → nivel ${propiedad.nivel}")
                             }
                             currentInfoWindow?.show(stage)
@@ -530,7 +553,10 @@ class GameScreen(game: Main) : BaseScreen(game) {
             }
 
             override fun pan(x: Float, y: Float, deltaX: Float, deltaY: Float): Boolean {
-                targetCameraPos.add(-deltaX * camera.zoom, deltaY * camera.zoom, 0f)
+                // Con el terreno completo a la vista no hay a dónde moverse
+                if (VistaMapa.mezclaCentro(camera.zoom, maxZoom) < 0.99f) {
+                    targetCameraPos.add(-deltaX * camera.zoom, deltaY * camera.zoom, 0f)
+                }
                 return true
             }
 
@@ -560,6 +586,40 @@ class GameScreen(game: Main) : BaseScreen(game) {
         }
     }
 
+    /** Después de comprar o mejorar: actualiza el dibujo y arranca la animación de la obra. */
+    private fun iniciarObra(propId: String) {
+        val entry = renderEntries.find { it.propiedad.id == propId } ?: return
+        val anterior = entry.cachedTex
+        invalidateRenderEntry(entry.propiedad.id)
+        obraRenderer.iniciar(entry.propiedad, entry.cachedTex, anterior)
+    }
+
+    private fun terminarObras() {
+        GestorObras.reiniciar()
+        obraRenderer.limpiar()
+    }
+
+    /** Dónde se dibuja un edificio según el zoom (LOD). */
+    private fun areaDe(entry: RenderEntry): AreaEdificio {
+        val p = entry.propiedad
+        val zoom = camera.zoom
+        var drawY = entry.bWorldY
+        var scale = 1f
+
+        // LOD + Fix visual para Edificios generales
+        if (zoom > maxZoomForFullBuildings) {
+            scale = 0.72f
+            // Subir un poco los edificios 1 y 2 cuando se encogen para que no se hundan
+            smallBuildingYOffset[p.id]?.let { offset ->
+                drawY += offset * (zoom.coerceAtMost(VistaMapa.ZOOM_NORMAL) - maxZoomForFullBuildings) / 2f
+            }
+        }
+
+        val w = p.renderW * scale
+        // Centrar horizontalmente al escalar (usando el centro original bWorldX)
+        return AreaEdificio(entry.bDrawX + (p.renderW - w) * 0.5f, drawY, w, p.renderH * scale)
+    }
+
     /**
      * Calcula la posición en el mundo de la burbuja interactiva de recaudación
      * encima del edificio según su escala actual y offsets de LOD.
@@ -574,7 +634,7 @@ class GameScreen(game: Main) : BaseScreen(game) {
         if (useSmallScale) {
             scale = 0.72f
             smallBuildingYOffset[p.id]?.let { offset ->
-                drawY += offset * (zoom - maxZoomForFullBuildings) / 2f
+                drawY += offset * (zoom.coerceAtMost(VistaMapa.ZOOM_NORMAL) - maxZoomForFullBuildings) / 2f
             }
         }
 
@@ -636,6 +696,9 @@ class GameScreen(game: Main) : BaseScreen(game) {
                 cachedTex  = getBuildingTexture(propiedad)
             ))
         }
+
+        // De atrás hacia adelante, para que los fantasmas no tapen a los edificios de enfrente
+        renderEntries.sortByDescending { it.bWorldY }
 
         // Precalcular acumuladores para el HUD
         recalcularHUDCache()
@@ -781,7 +844,10 @@ class GameScreen(game: Main) : BaseScreen(game) {
     }
 
     private fun actualizarCamara() {
-        camera.position.lerp(targetCameraPos, 0.2f)
+        // Al alejarse de más, la vista se va centrando en el mapa; al acercarse regresa
+        val mezcla = VistaMapa.mezclaCentro(camera.zoom, maxZoom)
+        tempCamara.set(targetCameraPos).lerp(tempCentro.set(VistaMapa.CENTRO_X, VistaMapa.CENTRO_Y, 0f), mezcla)
+        camera.position.lerp(tempCamara, 0.2f)
         camera.update()
         renderer?.setView(camera)
         // OPTIMIZACIÓN: Actualizar el rect de culling 2D una vez por frame
@@ -791,43 +857,38 @@ class GameScreen(game: Main) : BaseScreen(game) {
     private fun renderizarMundo(delta: Float) {
         val r = renderer ?: return
         val zoom = camera.zoom
-        r.render(layerIndicesToRender)
+        val lejano = mapaLejano
+        if (zoom > VistaMapa.ZOOM_NORMAL && lejano != null) {
+            r.batch.begin()
+            lejano.dibujar(r.batch)
+            r.batch.end()
+        } else {
+            r.render(layerIndicesToRender)
+        }
 
         r.batch.begin()
         try {
             r.batch.color = Color.WHITE
 
-            val drawLabels    = zoom <= maxZoomForLabels
-            val useSmallScale = zoom > maxZoomForFullBuildings
+            val drawLabels = zoom <= maxZoomForLabels
 
-            // ====================== EDIFICIOS COMPRADOS ======================
+            // ====================== EDIFICIOS (fantasma, en obra o comprados) ======================
             for (entry in renderEntries) {
-                if (!entry.propiedad.comprada) continue
-
                 val p   = entry.propiedad
                 val tex = entry.cachedTex ?: continue
 
                 // Culling 2D usando coordenadas del EDIFICIO
                 if (!isVisible(entry.bWorldX, entry.bWorldY, p.renderW, p.renderH)) continue
 
-                var drawY = entry.bWorldY
-                var scale = 1f
-
-                // LOD + Fix visual para Edificios generales
-                if (useSmallScale) {
-                    scale = 0.72f
-                    // Subir un poco los edificios 1 y 2 cuando se encogen para que no se hundan
-                    smallBuildingYOffset[p.id]?.let { offset ->
-                        drawY += offset * (zoom - maxZoomForFullBuildings) / 2f
+                val area = areaDe(entry)
+                when {
+                    obraRenderer.tieneObra(p.id) -> obraRenderer.dibujarEdificio(r.batch, p.id, area)
+                    p.comprada -> r.batch.draw(tex, area.x, area.y, area.ancho, area.alto)
+                    else -> {
+                        val opacidad = FantasmasEncimados.opacidad(p.id, zoom, estaComprado, distanciaALaCamara)
+                        obraRenderer.dibujarFantasma(r.batch, tex, area, opacidad)
                     }
                 }
-
-                val w = p.renderW * scale
-                val h = p.renderH * scale
-                // Centrar horizontalmente al escalar (usando el centro original bWorldX)
-                val drawX = entry.bDrawX + (p.renderW - w) * 0.5f
-
-                r.batch.draw(tex, drawX, drawY, w, h)
             }
 
             // ====================== ETIQUETAS (solo si cerca) ======================
@@ -858,6 +919,13 @@ class GameScreen(game: Main) : BaseScreen(game) {
                 }
             }
 
+            // ====================== OBRAS: grúa, bloques, trabajadores y progreso ======================
+            for (entry in renderEntries) {
+                if (obraRenderer.tieneObra(entry.propiedad.id)) {
+                    obraRenderer.dibujarEfectos(r.batch, entry.propiedad.id, areaDe(entry))
+                }
+            }
+
             // Tutorial highlight
             tutorialHighlightPos?.let { pos ->
                 tutorialTimer += delta
@@ -878,7 +946,8 @@ class GameScreen(game: Main) : BaseScreen(game) {
                 if (!BuildingIncomeManager.tieneIngresoListo(entry.propiedad.id)) continue
 
                 val bubblePos = calcularPosicionBurbuja(entry)
-                val baseSize = 360f * bubblePulse
+                // Con la vista muy alejada la burbuja crece para que se siga viendo
+                val baseSize = 360f * bubblePulse * (zoom / VistaMapa.ZOOM_NORMAL).coerceAtLeast(1f)
                 val drawBX = bubblePos.x - baseSize / 2f
                 val drawBY = bubblePos.y + bobOffset - baseSize / 2f
 
@@ -936,6 +1005,10 @@ class GameScreen(game: Main) : BaseScreen(game) {
 
         // Actualizar ciclos independientes por edificio respetando la velocidad seleccionada (1x / 2x / PAUSA)
         if (decisionWindow == null && !cycleTimeController.estaPausado) {
+            GestorObras.actualizar(delta * cycleTimeController.velocidadActual.multiplicador).forEach { id ->
+                obraRenderer.liberar(id)
+                AudioManager.reproducirSonidoDinero()
+            }
             val completados = BuildingIncomeManager.actualizar(delta * cycleTimeController.velocidadActual.multiplicador)
             if (completados.isNotEmpty()) {
                 hudDirty = true
@@ -1003,6 +1076,7 @@ class GameScreen(game: Main) : BaseScreen(game) {
     override fun hide() {
         super.hide()
         if (modoCarga) autoGuardado.guardarAhora()
+        terminarObras()
     }
 
     // ── Resize / Dispose ──────────────────────────────────────────────
@@ -1011,6 +1085,11 @@ class GameScreen(game: Main) : BaseScreen(game) {
         dialogoActor?.setSize(stage.width, stage.height)
         camera.viewportWidth  = width.toFloat()
         camera.viewportHeight = height.toFloat()
+        maxZoom = VistaMapa.zoomMaximo(camera.viewportWidth, camera.viewportHeight)
+        if (camera.zoom > maxZoom) {
+            camera.zoom = maxZoom
+            initialZoom = maxZoom
+        }
         camera.update()
     }
 
@@ -1022,6 +1101,8 @@ class GameScreen(game: Main) : BaseScreen(game) {
         bubbleTexture.dispose()
         worldFont.dispose()
         labelBgTexture.dispose()
+        obraRenderer.dispose()
+        mapaLejano?.dispose()
         buildingTextureCache.values.forEach { it?.dispose() }
         buildingTextureCache.clear()
         map?.dispose()
